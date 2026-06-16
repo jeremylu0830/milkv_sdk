@@ -37,6 +37,35 @@
 #include <asm-generic/io.h>
 #include <linux/miscdevice.h>
 #include "rtos_cmdqu.h"
+#include <linux/ktime.h>
+#include <linux/proc_fs.h>
+#include <linux/seq_file.h>
+#include <linux/uaccess.h>
+
+/* 探針時間戳(ns)。ping-pong 同時只有一筆在飛,用全域即可 */
+static u64 g_b1;    /* 即將 kick 小核 */
+static u64 g_b2;    /* 小核回覆中斷剛進來(IRQ) */
+static u64 g_b2b;   /* workqueue handler 開始執行 */
+
+/* 讀 /proc/cvi_rpmsg_probe 會拿到 "b1 b2 b2b\n" */
+static int probe_show(struct seq_file *m, void *v)
+{
+	seq_printf(m, "%llu %llu %llu\n", g_b1, g_b2, g_b2b);
+	return 0;
+}
+
+static int probe_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, probe_show, NULL);
+}
+
+static const struct proc_ops probe_proc_ops = {
+	.proc_open    = probe_open,
+	.proc_read    = seq_read,
+	.proc_lseek   = seq_lseek,
+	.proc_release = single_release,
+};
+
 
 struct cvi_virdev {
 	struct virtio_device vdev;
@@ -121,8 +150,12 @@ static bool cvi_rpmsg_notify(struct virtqueue *vq)
 	struct cmdqu_t cmd = {0};
     cmd.param_ptr = mu_rpmsg;
 	cmd.cmd_id = queue_id;
+
+	if (rpvq->simple_id == 1)        /* ★ 只記 TX queue 的 notify */
+		g_b1 = ktime_get_ns();
 	rtos_cmdqu_send(&cmd);
 
+	
 	mutex_unlock(&rpvq->rpdev->lock);
 
 	return true;
@@ -301,6 +334,7 @@ static volatile int rtos_cmd_id;
 
 static void rpmsg_work_handler(struct work_struct *work)
 {
+	g_b2b = ktime_get_ns();     /* ★ b2b: workqueue handler 開始跑 */
 	// virtqueue callback
 	struct cvi_virdev *cvi_virdev_inst = container_of(vdev_isr, struct cvi_virdev, vdev);
 	cvi_virdev_inst->vq[rtos_cmd_id]->callback(cvi_virdev_inst->vq[rtos_cmd_id]);
@@ -308,6 +342,7 @@ static void rpmsg_work_handler(struct work_struct *work)
 
 static void rtos_cmdqu_handler(unsigned char cmd_id, unsigned int param_ptr, void* device_id)
 {
+	g_b2 = ktime_get_ns();      /* ★ b2: IRQ 進入 */
 	rtos_cmd_id = cmd_id;
 	schedule_delayed_work(&rpmsg_work, 0);
 }
@@ -372,6 +407,7 @@ static int cvi_rpmsg_probe(struct platform_device *pdev)
 		return -1;
 	}
 
+	proc_create("cvi_rpmsg_probe", 0444, NULL, &probe_proc_ops);
 	return ret;
 }
 
